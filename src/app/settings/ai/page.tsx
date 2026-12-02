@@ -1,3 +1,4 @@
+import AnthropicSettingsClient from "@/components/ai/AnthropicSettingsClient";
 import ByokSettingsClient from "@/components/ai/ByokSettingsClient";
 import { PlatformConnection } from "@/components/settings/PlatformConnection";
 import { SettingsPage } from "@/components/settings/SettingsPage";
@@ -12,7 +13,10 @@ export default async function AiSettingsPage() {
   const ctx = await requirePageOrgContext();
   const statuses = await runInOrganization(ctx.organizationId, () => listPlatformStatus());
   return (
-    <SettingsPage title="AI provider" description="The OpenRouter connection and models every AI feature uses, and where its prompts and traces live.">
+    <SettingsPage title="AI provider" description="Your own Anthropic key or the OpenRouter connection and models AI features use, and where their prompts and traces live.">
+      <div className="mb-4">
+        <AnthropicSettingsClient />
+      </div>
       <ByokSettingsClient>
         <section className="flex flex-col gap-3 pt-4">
           <div>

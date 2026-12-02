@@ -8,6 +8,13 @@ import {
 } from "@/lib/ai/openrouter-types";
 import { getPrompt, getPromptTemplate, traceGeneration, type ResolvedPrompt } from "@/lib/observability/langfuse";
 import { getOpenRouterRuntime } from "./runtime";
+import {
+  ANTHROPIC_PROVIDER_LABEL,
+  buildAnthropicStructuredRequest,
+  getAnthropicDirectRuntime,
+  readAnthropicToolCall,
+  type AnthropicDirectRuntime,
+} from "./anthropicStructured";
 
 /**
  * Every structured answer in the app is requested as a function call, never
@@ -35,6 +42,11 @@ import { getOpenRouterRuntime } from "./runtime";
  * finishing with `length` and no call, and neither `reasoning.effort` nor
  * `reasoning.max_tokens` capped it reliably. A `length` finish is therefore
  * retried with double the output budget each time.
+ *
+ * An organization that switched AI to its own Anthropic key (Settings, AI
+ * provider) is answered by the Messages API instead, through the same loop
+ * (anthropicStructured.ts writes the request and reads the answer). A call
+ * with OpenRouter plugins (web search) stays on OpenRouter.
  *
  * The whole completion, every attempt, is one Langfuse generation: the
  * messages sent, the prompt versions they came from (the caller's, plus
@@ -157,12 +169,23 @@ function parsedOrText(text: string): unknown {
 
 export async function completeStructuredWithOpenRouter(
   input: StructuredCompletionInput,
-  dependencies: { runtime?: StructuredCompletionRuntime; sleep?: typeof sleep } = {},
+  dependencies: {
+    runtime?: StructuredCompletionRuntime;
+    /** Resolves the direct Anthropic setup; null means OpenRouter. Tests that fake `runtime` skip it. */
+    anthropic?: (timeoutMs: number) => Promise<AnthropicDirectRuntime | null>;
+    sleep?: typeof sleep;
+  } = {},
 ): Promise<StructuredCompletionResult> {
-  const { client, selection, provider } = await (dependencies.runtime ?? getOpenRouterRuntime)(
-    input.requestedModel,
-    input.timeoutMs,
-  );
+  const resolveDirect = input.plugins?.length
+    ? null
+    : dependencies.anthropic ?? (dependencies.runtime ? null : getAnthropicDirectRuntime);
+  const direct = resolveDirect ? await resolveDirect(input.timeoutMs) : null;
+  const openRouter = direct
+    ? null
+    : await (dependencies.runtime ?? getOpenRouterRuntime)(input.requestedModel, input.timeoutMs);
+  const selection = direct
+    ? { provider: ANTHROPIC_PROVIDER_LABEL, modelId: direct.model }
+    : openRouter!.selection;
   const maxAttempts = Math.max(1, Math.floor(input.maxAttempts ?? DEFAULT_MAX_ATTEMPTS));
   let outputTokens = input.maxOutputTokens;
   const [outputRule, defaultDescription] = await Promise.all([
@@ -181,7 +204,7 @@ export async function completeStructuredWithOpenRouter(
       model: selection.modelId,
       messages,
       ...openRouterTokenLimit(selection.modelId, outputTokens),
-      provider,
+      provider: openRouter!.provider,
       ...(input.plugins?.length ? { plugins: input.plugins } : {}),
       tools: [{
         type: "function" as const,
@@ -195,10 +218,61 @@ export async function completeStructuredWithOpenRouter(
     };
   }
 
+  async function attemptAnthropic(runtime: AnthropicDirectRuntime): Promise<Omit<StructuredCompletionResult, "attempts">> {
+    const request = buildAnthropicStructuredRequest({
+      model: runtime.model,
+      system: messages[0].content,
+      userPrompt: input.userPrompt,
+      maxOutputTokens: outputTokens,
+      schemaName: input.schemaName,
+      schemaDescription: input.schemaDescription ?? defaultDescription?.text ?? "",
+      jsonSchema: input.jsonSchema,
+    });
+    input.onRequest?.(request as unknown as Record<string, unknown>);
+    const response = await runtime.client.beta.messages.create(request, { signal: input.signal });
+    spent.reported = true;
+    spent.input += response.usage.input_tokens ?? 0;
+    spent.output += response.usage.output_tokens ?? 0;
+    const reading = readAnthropicToolCall(response, input.schemaName);
+    switch (reading.kind) {
+      case "refusal":
+        // Not a RejectedAttemptError: the same prompt would be declined again.
+        throw new Error(`Claude declined this request${reading.category ? ` (${reading.category})` : ""}`);
+      case "length": {
+        const used = request.max_tokens;
+        outputTokens = used * 2;
+        throw new RejectedAttemptError(`The model ran out of output tokens (${used}) before calling ${input.schemaName}`);
+      }
+      case "prose":
+        throw new RejectedAttemptError(`The model answered in prose instead of calling ${input.schemaName}`);
+      case "empty":
+        throw new RejectedAttemptError(`The model returned neither a ${input.schemaName} call nor content`);
+    }
+    const text = reading.text;
+    if (!isJsonObjectText(text)) {
+      throw new RejectedAttemptError(`The ${input.schemaName} call carried arguments that are not a JSON object`);
+    }
+    try {
+      input.accept?.(text);
+    } catch (error) {
+      throw new RejectedAttemptError(error instanceof Error ? error.message : String(error));
+    }
+    return {
+      text,
+      provider: ANTHROPIC_PROVIDER_LABEL,
+      // A server-side fallback may have answered; report the model that did.
+      model: response.model || runtime.model,
+      request: request as unknown as Record<string, unknown>,
+      response,
+      usage: { inputTokens: response.usage.input_tokens, outputTokens: response.usage.output_tokens },
+    };
+  }
+
   async function attempt(): Promise<Omit<StructuredCompletionResult, "attempts">> {
+    if (direct) return attemptAnthropic(direct);
     const request = buildRequest();
     input.onRequest?.(request);
-    const response: StructuredChatResponse = await client.chat.completions.create(request as never, { signal: input.signal });
+    const response: StructuredChatResponse = await openRouter!.client.chat.completions.create(request as never, { signal: input.signal });
     if (response.usage) {
       spent.reported = true;
       spent.input += response.usage.prompt_tokens ?? 0;

@@ -23,6 +23,21 @@ The column config (`AiConfig`) lives in `src/lib/grid/types.ts`. OpenRouter
 model IDs are persisted directly in `AiConfig.modelKey`, together with the
 selected upstream provider in `AiConfig.upstreamProvider`.
 
+## Direct Anthropic (an organization's own Claude key)
+
+An organization can instead store its own Anthropic API key (Settings, AI
+provider; one `grid_providers` row keyed `anthropic-direct`, the key encrypted
+in `grid_provider_credentials`; `anthropicSettings.ts`). When it is on,
+`completeStructuredWithOpenRouter` answers through the Messages API
+(`server/anthropicStructured.ts`) with the same prompts, retry rules and
+Langfuse trace: one tool call, `tool_choice: "auto"` (current models reject a
+forced choice), no `thinking` parameter, and the server-side refusal fallback
+on models that accept it. That covers CRM classification, CRM drafts and the
+Tables formula helper. A call with OpenRouter plugins (web search), call
+transcription (Claude takes no audio) and Tables AI columns stay on
+OpenRouter. It is kept out of the AI catalog on purpose: the catalog feeds the
+Tables AI column picker.
+
 ## BYOK-only requirement
 
 OpenRouter does not expose its “Shared capacity fallback” switch through the
